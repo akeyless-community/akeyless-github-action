@@ -4,6 +4,7 @@ const akeylessApi = require('./akeyless_api');
 const fs = require('fs');
 const path = require('path');
 const akeylessCloud = require('./cloud_id');
+const { formatError } = require('./errors');
 
 function handleActionFail(message, debugMessage) {
     const detail = debugMessage || message;
@@ -26,7 +27,7 @@ async function accessKeyLogin(apiUrl, accessId) {
 async function jwtLogin(apiUrl, accessId, audienceUrl) {
     core.debug('Fetching JWT from Github');
     const githubToken = audienceUrl ? await core.getIDToken(audienceUrl) : await core.getIDToken();
-    opts = {
+    const opts = {
         'access-type': 'jwt',
         'access-id': accessId,
         jwt: githubToken
@@ -65,7 +66,7 @@ async function gcpLogin(apiUrl, accessId) {
     core.debug('getting gcp cloud id');
     const gcpCloudId = await akeylessCloud.getCloudId('gcp')
     const gcpAudience = core.getInput('gcp-audience');
-    opts = {'access-id': accessId, 'access-type': 'gcp', 'cloud-id': gcpCloudId, 'gcp-audience': gcpAudience}
+    const opts = {'access-id': accessId, 'access-type': 'gcp', 'cloud-id': gcpCloudId, 'gcp-audience': gcpAudience}
     return loginHelper(opts, apiUrl)
 }
 
@@ -73,7 +74,7 @@ async function kubernetesLogin(apiUrl, accessId) {
     const gatewayUrl = core.getInput('gateway-url')
     const authConfigName = core.getInput('k8s-auth-config-name')
     const serviceAccountToken = await readK8SServiceAccountJWT()
-    opts = {'access-id': accessId, 'access-type': "k8s", 'k8s-auth-config-name': authConfigName, 'gateway-url': gatewayUrl, 'k8s-service-account-token': serviceAccountToken}
+    const opts = {'access-id': accessId, 'access-type': "k8s", 'k8s-auth-config-name': authConfigName, 'gateway-url': gatewayUrl, 'k8s-service-account-token': serviceAccountToken}
     return loginHelper(opts, apiUrl)
 }
 
@@ -92,7 +93,7 @@ async function readK8SServiceAccountJWT() {
 
 async function uidLogin(apiUrl, accessId) {
     const universalIdentityToken = core.getInput('uid_token')
-    opts = {'access-id': accessId, 'access-type': 'universal_identity', 'uid_token': universalIdentityToken }
+    const opts = {'access-id': accessId, 'access-type': 'universal_identity', 'uid_token': universalIdentityToken }
     return loginHelper(opts, apiUrl)
 }
 
@@ -104,9 +105,7 @@ async function loginHelper(opts, apiUrl) {
         const authResult = await api.auth(authBody)
         return authResult
     } catch (error) {
-        const detail = typeof error === 'object'
-            ? (error.body ? JSON.stringify(error.body) : JSON.stringify(error))
-            : String(error);
+        const detail = formatError(error);
         handleActionFail('Failed to login to Akeyless', `Failed to login to Akeyless: ${detail}`)
     }
 }
