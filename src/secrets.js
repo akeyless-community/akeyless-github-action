@@ -126,8 +126,8 @@ async function exportRotatedSecrets(akeylessToken, rotatedSecrets, apiUrl, expor
             setOutput(secretValue, rotateParams, exportSecretsToOutputs, exportSecretsToEnvironment, parseJsonSecrets)
         }
     } catch (error) {
-        core.debug(`Failed to export rotated secret '${secretName}': ${formatError(error)}`);
-        const errorMessage = error?.body?.error || error?.message || 'Unknown error';
+        const errorMessage = formatError(error);
+        core.debug(`Failed to export rotated secret '${secretName}': ${errorMessage}`);
         core.setFailed(`Failed to export rotated secret '${secretName}': ${errorMessage}`);
     }
 }

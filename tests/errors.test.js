@@ -9,11 +9,13 @@ const { formatError } = require('../src/errors');
 
 const MARKER = 'MARKER';
 
-// Shape the akeyless SDK rejects with: the original request (with token/value) is inside.
+// Shape the akeyless SDK rejects with: the original request (with token/value) is inside,
+// both in `response` and in the nested superagent `error`.
 const sdkError = (status) => ({
   status,
   body: { error: 'server error' },
   response: { req: { data: { token: MARKER, value: MARKER, 'access-key': MARKER } } },
+  error: Object.assign(new Error('Conflict'), { response: { req: { data: { token: MARKER } } } }),
 });
 
 function loggedText() {
@@ -30,6 +32,7 @@ describe('formatError', () => {
     ['plain Error', new Error('boom'), 'boom'],
     ['network error', { error: new Error('connect ECONNREFUSED') }, 'connect ECONNREFUSED'],
     ['unknown object', { response: {} }, 'request failed'],
+    ['HTTP error without server text', { status: 502, body: {}, error: new Error('Bad Gateway') }, '502 Bad Gateway'],
     ['string', 'boom', 'boom'],
   ])('%s', (_, error, expected) => {
     expect(formatError(error)).toBe(expected);

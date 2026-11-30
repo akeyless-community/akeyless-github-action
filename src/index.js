@@ -37,8 +37,8 @@ async function run() {
         } else {
             const akeylessLoginResponse = await akeylessLogin(accessId, accessType, apiUrl, audienceUrl);
             akeylessToken = akeylessLoginResponse['token'];
-            core.setSecret(akeylessToken);
         }
+        core.setSecret(akeylessToken);
     } catch (error) {
         core.debug(`Failed to login to Akeyless: ${error}`);
         core.setFailed(`Failed to login to Akeyless: ${error && error.message ? error.message : error}`);
