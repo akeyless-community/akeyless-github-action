@@ -9,6 +9,8 @@ jobs:
   git-release-creation:
     name: akeyless-github-action-git-release-creation
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - name: Check out akeyless-github-action code
         uses: actions/checkout@v5
@@ -22,11 +24,13 @@ jobs:
           git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
 
       - name: Create Tag
+        id: tag
         run: |
           version=$(cat "${GITHUB_WORKSPACE}/version" | sed -n '/v[0-9]\{1,\}.[0-9]\{1,\}.[0-9]\{1,\}/p')
           git tag -a $version -m "tagged $version"
           git push origin $version
           echo "version=${version}" >> "$GITHUB_ENV"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Create Release
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
@@ -39,4 +43,199 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        
+
+  # Adds this release to the Akeyless artifacts page (artifacts.akeyless.dev, then artifacts.akeyless.io).
+  # Skipped, without failing the release, until the five ARTIFACT_CATALOG_* secrets are set.
+  catalog:
+    name: Publish catalog entry
+    needs: git-release-creation
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CATALOG_READY: ${{ secrets.ARTIFACT_CATALOG_WIF_PROVIDER != '' }}
+    steps:
+      - name: Skip when the catalog secrets are not set
+        if: env.CATALOG_READY != 'true'
+        run: echo "::notice::The ARTIFACT_CATALOG_* secrets are not set, so this release was not added to the artifacts page."
+
+      - name: Build catalog release payload
+        if: env.CATALOG_READY == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.git-release-creation.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+
+          const REPO = process.env.REPO;
+          const TAG = process.env.TAG;
+          const VERSION = TAG.replace(/^v/, '');
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          function formatSize(bytes) {
+            if (!Number.isFinite(bytes) || bytes <= 0) return null;
+            if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+            if (bytes >= 1024) return (bytes / 1024).toFixed(2) + ' KB';
+            return bytes + ' bytes';
+          }
+
+          function truncate(text, max) {
+            return text.length <= max ? text : text.slice(0, max - 1).trimEnd() + '…';
+          }
+
+          // Plain text of a release note line: no commit SHAs, PR links, contributor credits or Markdown links.
+          function cleanNote(text) {
+            return text
+              .replace(/^[0-9a-f]{7,40}:?\s+/, '')
+              .replace(/\s+by @[\w.-]+ in https:\/\/github\.com\/\S+$/i, '')
+              .replace(/\s+in https:\/\/github\.com\/\S+\/pull\/\d+$/i, '')
+              .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+              .replace(/\*\*/g, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+          }
+
+          // Changes to how the project is built and tested, not to what users get.
+          const NOISE = [/^(chore|ci|test|tests|docs|build)(\([^)]*\))?!?:/i, /\bbump(ed)? (the )?version\b/i, /^merge (pull request|branch)\b/i];
+
+          // List items of a release body, or its prose when it has none. Skips "New Contributors" and "Full Changelog".
+          function notesFrom(body) {
+            const lines = body.replace(/\r/g, '').split('\n');
+            const changes = [];
+            let listed = false;
+            let skipping = false;
+            for (const line of lines) {
+              const heading = /^\s*#{1,6}\s+(.*)$/.exec(line);
+              if (heading) {
+                skipping = /new contributors/i.test(heading[1]);
+                continue;
+              }
+              if (skipping) continue;
+              const item = /^\s*[-*+]\s+(.*)$/.exec(line);
+              if (!item) continue;
+              listed = true;
+              const text = cleanNote(item[1]);
+              if (text && !NOISE.some((pattern) => pattern.test(text))) changes.push(text);
+            }
+            if (!listed) {
+              const prose = cleanNote(lines.filter((line) => line.trim() && !/^\s*#/.test(line) && !/full changelog/i.test(line)).join(' '));
+              if (prose) changes.push(prose);
+            }
+            return changes.slice(0, 20).map((change) => truncate(change, 400));
+          }
+
+          async function readJson(url, headers = {}) {
+            const res = await fetch(url, { headers: { 'user-agent': REPO, ...headers } });
+            if (!res.ok) throw new Error(url + ' answered ' + res.status);
+            return res.json();
+          }
+
+          // Size of a download, or undefined when it is not there. Asks for the uncompressed length.
+          async function sizeOf(url) {
+            const res = await fetch(url, { method: 'HEAD', headers: { 'accept-encoding': 'identity' } });
+            return res.ok ? formatSize(Number(res.headers.get('content-length'))) : undefined;
+          }
+
+          // Registries can take a few minutes to list a version they just accepted.
+          async function waitFor(label, find, tries = 40, every = 30000) {
+            for (let attempt = 1; attempt <= tries; attempt += 1) {
+              const found = await find().catch(() => null);
+              if (found) return found;
+              if (attempt < tries) {
+                console.log(label + ' is not there yet; checking again in ' + every / 1000 + 's');
+                await sleep(every);
+              }
+            }
+            throw new Error(label + ' did not appear in time');
+          }
+
+          async function githubRelease() {
+            const headers = { accept: 'application/vnd.github+json' };
+            if (process.env.GH_TOKEN) headers.authorization = 'Bearer ' + process.env.GH_TOKEN;
+            const found = await readJson('https://api.github.com/repos/' + REPO + '/releases/tags/' + encodeURIComponent(TAG), headers);
+            return {
+              date: found.published_at.slice(0, 10),
+              url: found.html_url,
+              changes: notesFrom(found.body || ''),
+              assets: (found.assets || [])
+                .filter((asset) => asset.state === 'uploaded')
+                .map((asset) => ({ file: asset.name, href: asset.browser_download_url, size: formatSize(asset.size) })),
+            };
+          }
+
+          // Release files sorted onto platforms by rules [{ platform, match, label }], at most 6 each.
+          function sortAssets(assets, rules) {
+            const packages = {};
+            for (const asset of assets) {
+              const rule = rules.find((item) => item.match.test(asset.file));
+              if (!rule) continue;
+              const list = (packages[rule.platform] = packages[rule.platform] || []);
+              if (list.length < 6) list.push({ file: asset.file, label: rule.label(asset.file), href: asset.href, size: asset.size });
+            }
+            return packages;
+          }
+
+          // Files named <tool>_<Os>_<arch>.tar.gz or .zip, as GoReleaser writes them, plus checksums.txt.
+          function goreleaser(prefix) {
+            const arch = (name) => (/arm64/i.test(name) ? 'ARM (arm64)' : 'Intel or AMD (x64)');
+            const escaped = prefix.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
+            return [
+              { platform: 'linux', match: new RegExp('^' + escaped + '.*_linux_[^.]+\\.(tar\\.gz|zip)$', 'i'), label: arch },
+              { platform: 'macos', match: new RegExp('^' + escaped + '.*_darwin_[^.]+\\.(tar\\.gz|zip)$', 'i'), label: arch },
+              { platform: 'windows', match: new RegExp('^' + escaped + '.*_windows_[^.]+\\.(tar\\.gz|zip)$', 'i'), label: arch },
+              { platform: 'checksums', match: /^checksums\.txt$/, label: () => 'SHA-256 checksums' },
+            ];
+          }
+
+          // The ghcr.io package page of an image or chart in this repository.
+          function ghcrPage(name) {
+            return 'https://github.com/' + REPO + '/pkgs/container/' + encodeURIComponent(name.slice(name.indexOf('/') + 1));
+          }
+
+          function release(date, changes, packages) {
+            return { version: VERSION, date, summary: changes.length ? truncate(changes[0], 240) : 'Version ' + VERSION, changes, packages };
+          }
+
+          async function build() {
+            const github = await githubRelease();
+            return release(github.date, github.changes, {
+              github: [{ file: REPO + '@' + TAG, label: 'Action', href: github.url, size: null, external: true }],
+            });
+          }
+
+          build()
+            .then((entry) => {
+              if (!Object.keys(entry.packages).length) throw new Error('No files found for ' + TAG);
+              fs.writeFileSync('release.json', JSON.stringify(entry, null, 2) + '\n');
+              console.log(JSON.stringify(entry, null, 2));
+            })
+            .catch((reason) => {
+              console.log('::error::' + reason.message);
+              process.exit(1);
+            });
+          EOF
+
+      - name: Publish catalog entry (staging)
+        if: env.CATALOG_READY == 'true'
+        uses: akeylesslabs/publish-artifact-catalog-action@5183317c0cbb85031dbfa4c90cccc944bbda9875 # v1.0.1
+        with:
+          bucket: ${{ secrets.ARTIFACT_CATALOG_STAGING_BUCKET }}
+          service_id: github-action
+          workload_identity_provider: ${{ secrets.ARTIFACT_CATALOG_WIF_PROVIDER }}
+          service_account: ${{ secrets.ARTIFACT_CATALOG_STAGING_SA }}
+          release_file: release.json
+
+      - name: Publish catalog entry (production)
+        if: env.CATALOG_READY == 'true'
+        uses: akeylesslabs/publish-artifact-catalog-action@5183317c0cbb85031dbfa4c90cccc944bbda9875 # v1.0.1
+        with:
+          bucket: ${{ secrets.ARTIFACT_CATALOG_PRODUCTION_BUCKET }}
+          service_id: github-action
+          workload_identity_provider: ${{ secrets.ARTIFACT_CATALOG_WIF_PROVIDER }}
+          service_account: ${{ secrets.ARTIFACT_CATALOG_PRODUCTION_SA }}
+          release_file: release.json
